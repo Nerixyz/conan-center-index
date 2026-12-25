@@ -220,7 +220,22 @@ class BoostConan(ConanFile):
             cppstd_flags.setdefault("26", "latest" if visual_version >= "195" else None)
             return cppstd_flags.get(cppstd)
 
-        func = {"gcc": _cppstd_gcc, "clang": _cppstd_clang, "apple-clang": _cppstd_apple_clang, "msvc": _cppstd_msvc}.get(compiler)
+        def _cppstd_clang_win(clang_version, cppstd):
+            """Return the flag for the given C++ standard and clang-cl version"""
+            cppstd_flags = {}
+            cppstd_flags.setdefault("98", "98")
+            cppstd_flags.setdefault("11", "11")
+            cppstd_flags.setdefault("14", "14")
+            cppstd_flags.setdefault("17", "17" if clang_version >= "5" else "latest")
+            cppstd_flags.setdefault("20", "20" if clang_version >= "13" else "latest" if clang_version >= "6" else None)
+            cppstd_flags.setdefault("23", "latest" if clang_version >= "13" else None)
+            cppstd_flags.setdefault("26", "latest" if clang_version >= "17" else None)
+            return cppstd_flags.get(cppstd.lstrip("gnu"))
+
+        if self._is_clang_cl:
+            func = _cppstd_clang_win
+        else:
+            func = {"gcc": _cppstd_gcc, "clang": _cppstd_clang, "apple-clang": _cppstd_apple_clang, "msvc": _cppstd_msvc}.get(compiler)
         flag = cppstd
         if func:
             flag = func(Version(compiler_version), str(cppstd))
@@ -382,7 +397,12 @@ class BoostConan(ConanFile):
 
     @property
     def _is_clang_cl(self):
-        return self.settings.os == "Windows" and self.settings.compiler == "clang"
+        return self.settings.os == "Windows" and self.settings.compiler == "clang" and \
+               bool(self.settings.compiler.get_safe("runtime"))
+
+    @property
+    def _is_msvc_static_runtime(self):
+        return is_msvc_static_runtime(self) or (self._is_clang_cl and "MT" in msvc_runtime_flag(self))
 
     @property
     def _python_executable(self):
@@ -615,6 +635,8 @@ class BoostConan(ConanFile):
 
     @property
     def _fPIC(self):
+        if self.settings.os == "Windows":
+            return False
         return self.options.get_safe("fPIC", self.default_options["fPIC"])
 
     @property
@@ -742,7 +764,7 @@ class BoostConan(ConanFile):
                 if not self.options.get_safe(f"without_{lib}"):
                     raise ConanInvalidConfiguration(f"Boost '{lib}' library requires multi threading")
 
-        if is_msvc(self) and self._shared and is_msvc_static_runtime(self):
+        if (is_msvc(self) or self._is_clang_cl) and self._shared and self._is_msvc_static_runtime:
             raise ConanInvalidConfiguration("Boost can not be built as shared library with MT runtime.")
 
         # FIXME: In 1.84.0, there are compilation errors on msvc shared build for boost.fiber. https://github.com/boostorg/fiber/issues/314
@@ -1022,8 +1044,8 @@ class BoostConan(ConanFile):
             libdir = os.path.join(os.path.dirname(libdest), "libs")
 
         candidates = [ldlibrary, library]
-        library_prefixes = [""] if is_msvc(self) else ["", "lib"]
-        library_suffixes = [".lib"] if is_msvc(self) else [".so", ".dll.a", ".a"]
+        library_prefixes = [""] if (is_msvc(self) or self._is_clang_cl) else ["", "lib"]
+        library_suffixes = [".lib"] if (is_msvc(self) or self._is_clang_cl) else [".so", ".dll.a", ".a"]
         if with_dyld:
             library_suffixes.insert(0, ".dylib")
 
@@ -1328,8 +1350,8 @@ class BoostConan(ConanFile):
         for define in self.conf.get("tools.build:defines", default=[], check_type=list):
             flags.append(f"define={define}")
 
-        if is_msvc(self):
-            flags.append(f"runtime-link={'static' if is_msvc_static_runtime(self) else 'shared'}")
+        if is_msvc(self) or self._is_clang_cl:
+            flags.append(f"runtime-link={'static' if self._is_msvc_static_runtime else 'shared'}")
             flags.append(f"runtime-debugging={'on' if 'd' in msvc_runtime_flag(self) else 'off'}")
 
         # For details https://boostorg.github.io/build/manual/master/index.html
@@ -1370,10 +1392,10 @@ class BoostConan(ConanFile):
         if self._fPIC:
             cxx_flags.append("-fPIC")
         if self.settings.build_type == "RelWithDebInfo":
-            if self.settings.compiler == "gcc" or "clang" in str(self.settings.compiler):
-                cxx_flags.append("-g")
-            elif is_msvc(self):
+            if is_msvc(self) or self._is_clang_cl:
                 cxx_flags.append("/Z7")
+            elif self.settings.compiler == "gcc" or "clang" in str(self.settings.compiler):
+                cxx_flags.append("-g")
 
         # Standalone toolchain fails when declare the std lib
         if self.settings.os not in ("Android", "Emscripten"):
@@ -1382,11 +1404,13 @@ class BoostConan(ConanFile):
                     flags.append(f"define=_GLIBCXX_USE_CXX11_ABI={self._gnu_cxx11_abi}")
 
                 if self.settings.compiler in ("clang", "apple-clang"):
-                    libcxx = {
-                        "libstdc++11": "libstdc++",
-                    }.get(str(self.settings.compiler.libcxx), str(self.settings.compiler.libcxx))
-                    cxx_flags.append(f"-stdlib={libcxx}")
-                    link_flags.append(f"-stdlib={libcxx}")
+                    raw_libcxx = self.settings.get_safe("compiler.libcxx")
+                    if raw_libcxx:
+                        libcxx = {
+                            "libstdc++11": "libstdc++",
+                        }.get(str(raw_libcxx), str(raw_libcxx))
+                        cxx_flags.append(f"-stdlib={libcxx}")
+                        link_flags.append(f"-stdlib={libcxx}")
             except ConanException:
                 pass
 
@@ -1437,7 +1461,7 @@ class BoostConan(ConanFile):
             if not self.dependencies["icu"].options.shared:
                 # Using ICU_OPTS to pass ICU system libraries is not possible due to Boost.Regex disallowing it.
                 icu_system_libs = self.dependencies["icu"].cpp_info.aggregated_components().system_libs
-                if is_msvc(self):
+                if is_msvc(self) or self._is_clang_cl:
                     icu_ldflags = " ".join(f"{l}.lib" for l in icu_system_libs)
                 else:
                     icu_ldflags = " ".join(f"-l{l}" for l in icu_system_libs)
@@ -1523,8 +1547,14 @@ class BoostConan(ConanFile):
     @property
     def _cxx(self):
         compilers_by_conf = self.conf.get("tools.build:compiler_executables", default={}, check_type=dict)
-        cxx = compilers_by_conf.get("cpp") or VirtualBuildEnv(self).vars().get("CXX")
+        env_vars = VirtualBuildEnv(self).vars()
+        cxx = compilers_by_conf.get("cpp") or env_vars.get("CXX")
         if cxx:
+            resolved_cxx = shutil.which(cxx, path=env_vars.get("PATH"))
+            if resolved_cxx:
+                return resolved_cxx
+            if self._settings_build.os == "Windows" and not os.path.splitext(cxx)[1] and " " not in cxx:
+                return f"{cxx}.exe"
             return cxx
         if is_apple_os(self) and self.settings.compiler == "apple-clang":
             return XCRun(self).cxx
@@ -1533,6 +1563,8 @@ class BoostConan(ConanFile):
         if self.settings.compiler == "gcc":
             return shutil.which(f"g++-{compiler_version}") or shutil.which(f"g++-{major}") or shutil.which("g++") or ""
         if self.settings.compiler == "clang":
+            if self._is_clang_cl:
+                return shutil.which("clang-cl", path=env_vars.get("PATH")) or ""
             return shutil.which(f"clang++-{compiler_version}") or shutil.which(f"clang++-{major}") or shutil.which("clang++") or ""
         return ""
 
@@ -1597,12 +1629,24 @@ class BoostConan(ConanFile):
         cxxflags = " ".join(self.conf.get("tools.build:cxxflags", default=[], check_type=list)) + " "
         cflags = " ".join(self.conf.get("tools.build:cflags", default=[], check_type=list)) + " "
         buildenv_vars = VirtualBuildEnv(self).vars()
+        if self._toolset == "clang-win":
+            # Work around b2 clang-win.jam bug deriving a malformed assembler path from lld-link
+            compilers_by_conf = self.conf.get("tools.build:compiler_executables", default={}, check_type=dict)
+            assembler = compilers_by_conf.get("asm") or buildenv_vars.get("AS") or {
+                ("x86", "64"): "ml64.exe",
+                ("x86", "32"): "ml.exe",
+                ("arm", "64"): "armasm64.exe",
+                ("arm", "32"): "armasm.exe",
+            }.get((self._b2_architecture, self._b2_address_model))
+            if assembler:
+                assembler_path = assembler.replace("\\", "/")
+                contents += f'<assembler>"{assembler_path}" '
         cppflags = buildenv_vars.get("CPPFLAGS", "") + " "
         ldflags = " ".join(self.conf.get("tools.build:sharedlinkflags", default=[], check_type=list)) + " "
         asflags = buildenv_vars.get("ASFLAGS", "") + " "
 
         sysroot = self.conf.get("tools.build:sysroot")
-        if sysroot and not is_msvc(self):
+        if sysroot and not is_msvc(self) and not self._is_clang_cl:
             sysroot = sysroot.replace("\\", "/")
             sysroot = f'"{sysroot}"' if ' ' in sysroot else sysroot
             cppflags += f"--sysroot={sysroot} "
@@ -1648,7 +1692,7 @@ class BoostConan(ConanFile):
     def _toolset(self):
         if is_msvc(self):
             return "clang-win" if self.settings.compiler.get_safe("toolset") == "ClangCL" else "msvc"
-        if self.settings.os == "Windows" and self.settings.compiler == "clang":
+        if self._is_clang_cl:
             return "clang-win"
         if self.settings.os == "Emscripten" and self.settings.compiler in ("clang", "emcc"):
             return "emscripten"
@@ -1687,6 +1731,8 @@ class BoostConan(ConanFile):
         }.get(str(self.settings.compiler), str(self.settings.compiler))
         if (self.settings.compiler, self.settings.os) == ("gcc", "Windows"):
             compiler = "mgw"
+        if self._toolset == "clang-win":
+            compiler = "clangw"
         os_ = ""
         if self.settings.os == "Macos":
             os_ = "darwin"
@@ -1713,7 +1759,7 @@ class BoostConan(ConanFile):
         if self.settings.os == "Emscripten" and not self.options.header_only:
             self._create_emscripten_libs()
 
-        if is_msvc(self) and self._shared:
+        if (is_msvc(self) or self._is_clang_cl) and self._shared:
             # Some boost releases contain both static and shared variants of some libraries (if shared=True)
             all_libs = set(collect_libs(self, "lib"))
             static_libs = set(l for l in all_libs if l.startswith("lib"))
@@ -1909,9 +1955,9 @@ class BoostConan(ConanFile):
                 "ach": "",
                 "version": "",
             }
-            if is_msvc(self):  # FIXME: mingw?
+            if is_msvc(self) or self._is_clang_cl:  # FIXME: mingw?
                 # FIXME: add 'y' when using cpython cci package and when python is built in debug mode
-                static_runtime_key = "s" if is_msvc_static_runtime(self) else ""
+                static_runtime_key = "s" if self._is_msvc_static_runtime else ""
                 debug_runtime_key = "g" if "d" in msvc_runtime_flag(self) else ""
                 debug_key = "d" if self.settings.build_type == "Debug" else ""
                 abi = static_runtime_key + debug_runtime_key + debug_key
@@ -1943,9 +1989,7 @@ class BoostConan(ConanFile):
             def add_libprefix(n):
                 """ On MSVC, static libraries are built with a 'lib' prefix. Some libraries do not support shared, so are always built as a static library. """
                 libprefix = ""
-                if is_msvc(self) and (not self._shared or n in self._dependencies["static_only"]):
-                    libprefix = "lib"
-                elif self._toolset == "clang-win":
+                if (is_msvc(self) or self._toolset == "clang-win") and (not self._shared or n in self._dependencies["static_only"]):
                     libprefix = "lib"
                 return libprefix + n
 
